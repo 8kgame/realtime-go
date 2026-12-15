@@ -3,7 +3,10 @@ package realtime
 import (
 	"context"
 	"errors"
+	"io"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -148,4 +151,31 @@ func TestWriteErrorSurvivesDisconnect(t *testing.T) {
 	if ctx.Err() == nil || c.counters.writeFailures.Load() != 1 {
 		t.Fatal("failed writer not retired")
 	}
+}
+
+func TestDrainRejectsQueuedSendBeforeWriterReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := testConnection(&memoryWire{})
+		defer c.close()
+		c.writer <- struct{}{}
+		queued := make(chan error, 1)
+		go func() { queued <- c.Send(t.Context(), "late") }()
+		synctest.Wait()
+		if c.pending.Load() != 1 {
+			t.Fatal("send did not queue")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go c.finishStream(ctx, io.NopCloser(strings.NewReader("")), time.Second)
+		synctest.Wait()
+		select {
+		case err := <-queued:
+			if err != ErrClosed || c.pending.Load() != 0 {
+				t.Fatalf("unexpected queued send: %v", err)
+			}
+		default:
+			t.Fatal("queued send still waiting during drain")
+		}
+		<-c.writer
+	})
 }

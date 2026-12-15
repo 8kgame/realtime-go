@@ -326,3 +326,95 @@ func TestStopAcceptingBeforeWaiting(t *testing.T) {
 		t.Fatal("accepted a new handshake during shutdown")
 	}
 }
+
+func TestHalfCloseFinishesExternalPush(t *testing.T) {
+	t.Run("finish", func(t *testing.T) { halfCloseExternalPush(t, false) })
+	t.Run("stop reading", func(t *testing.T) { halfCloseExternalPush(t, true) })
+}
+
+func halfCloseExternalPush(t *testing.T, stopReading bool) {
+	cfg, roots := loopbackConfig()
+	cfg.Transports = realtime.QUIC
+	ready := make(chan realtime.Connection, 1)
+	started, release := make(chan struct{}), make(chan struct{})
+	server := startServer(t, cfg, func(o *realtime.Options) {
+		o.MaxPendingSends = 1
+		o.NewProcessor = func(context.Context, realtime.ConnectionInfo) (realtime.MessageProcessor, error) {
+			return realtime.MessageProcessor{Inbound: identity, Outbound: func(ctx context.Context, msg string) (string, error) {
+				close(started)
+				select {
+				case <-release:
+					return "processed " + msg, nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			}}, nil
+		}
+		o.OnMessage = func(_ context.Context, c realtime.Connection, _ string) error {
+			ready <- c
+			return nil
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, stream := openStream(t, server.Addr(), roots, realtime.DefaultProtocol)
+	codec := realtime.VarintCodec{}
+	if err := codec.WriteMessage(stream, "start"); err != nil {
+		t.Fatal(err)
+	}
+	var c realtime.Connection
+	select {
+	case c = <-ready:
+	case <-ctx.Done():
+		t.Fatal("missing connection")
+	}
+	result := make(chan error, 1)
+	go func() { result <- c.Send(ctx, "push") }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("push not started")
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The active push occupies the only slot. Wait for the server to observe
+	// the FIN and reject new sends before letting the processor return.
+	waitFor(t, func() bool {
+		err := c.Send(ctx, "late")
+		if !errors.Is(err, realtime.ErrBackpressure) && !errors.Is(err, realtime.ErrClosed) {
+			t.Fatalf("unexpected late send: %v", err)
+		}
+		return errors.Is(err, realtime.ErrClosed)
+	})
+	if stopReading {
+		stream.CancelRead(1)
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				t.Fatalf("unexpected stop result: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("remote stop did not interrupt the draining writer")
+		}
+		if server.Stats().MessagesSent != 0 {
+			t.Fatal("interrupted writer reported success")
+		}
+		return
+	}
+	close(release)
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("active push failed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("push did not finish")
+	}
+	if got, err := codec.ReadMessage(stream); err != nil || got != "processed push" {
+		t.Fatalf("final push: %q, %v", got, err)
+	}
+	if _, err := codec.ReadMessage(stream); err != io.EOF {
+		t.Fatalf("expected FIN after one push, got %v", err)
+	}
+}

@@ -55,7 +55,8 @@ func binaryEcho(cfg realtime.Config) (*realtime.Server, error) {
 }
 ```
 
-- WSS carries one payload per binary message. A text message on this listener triggers close code 1003. Return or wrap `ErrInvalidMessage` in `OnMessage` to signal an invalid binary payload with code 1007. The server attempts a bounded close without sending error text.
+- WSS carries one payload per binary message. A text message on this listener triggers close code 1003.
+- Return or wrap `ErrInvalidMessage` in `OnMessage` to signal an invalid binary payload. WSS sends close code 1007 and QUIC sends application error `realtime.QUICInvalidMessageCode` (1007). Malformed or truncated binary QUIC frames also receive this code. A custom binary codec should return `ErrInvalidMessage` for invalid input or `io.ErrUnexpectedEOF` for incomplete messages. Close notices are best effort and omit the error text.
 - QUIC uses `realtime.DefaultBinaryProtocol` with `realtime.BinaryVarintCodec{}`. Prefix each payload with its length in bytes as a minimal unsigned base-128 varint. Empty messages are valid. The maximum payload is 64 KiB. Use `ListenBinaryWithCodec` with a distinct `QUICProtocol` for custom framing.
 - The receiver owns each delivered byte slice. Keep the sending buffer unchanged until `Send` returns. Binary processors must treat inputs as read-only and return the original input or a new owned buffer.
 - `BinaryOptions` has the same limits and lifecycle as `Options`. Its `NewProcessor` returns a `BinaryMessageProcessor` whose hooks work with `[]byte`. Both modes enforce the message limit before and after processing.
@@ -80,7 +81,8 @@ Set `WebSocketPath` to change the exact WSS route. Other paths return 404 unless
 - `OnMessage` is required. Calls run in order per connection, with different connections handled concurrently. An error ends that session.
 - `OnDisconnect` runs once after an admitted session ends. Keep cleanup short. The server waits for callbacks to finish.
 - `Connection.Send` serializes concurrent writes. Call it in application order when ordering matters. Success means the write completed locally. Use application acknowledgments when delivery must be confirmed.
-- `Server.Stats()` reports active connections, messages, timeouts, backpressure, write failures and callback panics. Each counter is read independently.
+- A peer can finish sending on QUIC and continue reading. Once the server sees a FIN, it rejects new and queued sends with `ErrClosed`. The active send, including any outbound processing, can finish within the drain and write deadlines. Caller cancellation, a remote stop or a connection close still interrupts it.
+- `Server.Stats()` reports active connections, admission, messages, timeouts, backpressure, write failures and callback panics. Each counter is read independently.
 
 Honor context cancellation and bound time spent in callbacks. A WebSocket reader can hold one pending message while a callback runs. A busy callback can delay disconnect detection when more messages are waiting.
 
@@ -136,16 +138,40 @@ The first dial counts as an attempt. The zero policy makes a single attempt. Del
 
 | Option | Default | Scope |
 | --- | --- | --- |
+| MaxPendingHandshakes | unlimited | Combined TCP sockets before upgrade and QUIC handshakes before acceptance |
+| HandshakesPerSecond | unlimited | Shared rate of new handshakes across both listeners |
+| HandshakeBurst | one second of rate | Initial and maximum handshake allowance |
+| HandshakeTimeout | 5s | WSS handshake stages and QUIC handshake inactivity |
 | MaxConnections | unlimited | Sessions across listeners, including upgrades, pending streams and cleanup |
-| MaxPendingSends | 32 | Active writer plus callers waiting to send on one connection |
-| WriteTimeout | 10s | Queueing and writing together, subject to earlier context deadlines |
 | StreamOpenTimeout | 10s | Waiting for the first QUIC stream |
-| FrameReadTimeout | 10s | Reading one QUIC message from its first byte |
+| FirstMessageTimeout | disabled | WSS upgrade or QUIC acceptance through the first complete message |
+| IdleTimeout | disabled | Interval between complete inbound messages |
+| FrameReadTimeout | 10s | Reading one message from its first byte, including WebSocket fragments |
+| MessagesPerSecond | unlimited | Inbound message rate per connection |
+| MessageBurst | one second of rate | Initial and maximum message allowance per connection |
+| MaxPendingSends | 32 | Active writer plus callers waiting to send on one connection |
+| WriteTimeout | 10s | Queueing, processing and writing, including WSS control frame contention |
 | DrainTimeout | 3s | Final QUIC reply after the peer finishes sending |
 
-Set a positive connection budget to reject excess sessions while existing peers continue. The limit applies after the transport handshake. Monitor `Stats.CapacityRejections` to track rejected sessions.
+Zero selects the default. Negative values or a burst without a positive rate fail at startup. Rates use token buckets that refill on demand. The server keeps no per-address table and sends no periodic application heartbeat.
 
-Zero selects the default. Negative limits fail at startup. A send rejected with `ErrBackpressure` writes no bytes. A canceled queued send leaves the active writer alone. An interrupted write can leave a partial message, so the connection closes. A quiet stream has no application read timer. QUIC transport idle limits still apply.
+### Handshake and session admission
+
+Set `MaxPendingHandshakes` to bound work before a session is established. A TCP socket occupies a slot until it closes or the server hands it off to a WebSocket. QUIC releases its slot on acceptance or handshake failure. Near the configured limit, QUIC may request address validation. The QUIC transport also limits total handshake duration to twice `HandshakeTimeout`.
+
+Set `AllowHandshake` for an optional early filter. It runs before the shared rate check and must be fast, nonblocking and safe for concurrent calls. Addresses may be unverified. A false result or panic rejects the attempt. A refused QUIC dial can generate multiple attempts. Monitor `Stats.PendingHandshakes` and `Stats.HandshakeRejections` when handshake controls are enabled.
+
+Enabling a handshake limit, filter or explicit handshake timeout also bounds HTTP read, write and idle time for fallback requests and failed upgrades. The server limits HTTP diagnostic output to a burst of four entries and one additional entry per second. Keep fallback handlers responsive to cancellation.
+
+Set `MaxConnections` to bound sessions after the transport handshake. Excess sessions are rejected without interrupting existing peers. Monitor `Stats.CapacityRejections` separately from handshake rejections.
+
+### Message limits
+
+`FirstMessageTimeout` includes the wait for a QUIC stream. `IdleTimeout` applies after the first complete message. Control frames and partial messages never extend either deadline. The earliest applicable deadline wins. Quiet sessions have no application read timer by default. QUIC transport idle limits still apply.
+
+Exceeding the inbound message allowance closes the offending session before processing or dispatch, with WSS code 1008 or QUIC application error `realtime.QUICRateLimitCode` (1008). The server sends no error text. Track these closures through `Stats.RateLimitRejections`.
+
+A send rejected with `ErrBackpressure` writes no bytes. A canceled queued send leaves the active writer alone. The earlier of the caller deadline and `WriteTimeout` bounds a send. An interrupted write can leave a partial message, so the connection closes.
 
 Call `Serve` once. Cancel its context or call `Close` to request shutdown, then wait for `Serve` to return before rebinding. Calling `Close` before `Serve` releases unused sockets.
 

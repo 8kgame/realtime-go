@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
@@ -28,6 +29,14 @@ const DefaultProtocol = "realtime-go/1"
 // DefaultBinaryProtocol is the QUIC protocol used by ListenBinary.
 const DefaultBinaryProtocol = "realtime-go/binary/1"
 
+// QUICInvalidMessageCode is the application close code for an invalid
+// binary payload or malformed binary frame.
+const QUICInvalidMessageCode = 1007
+
+// QUICRateLimitCode is the application close code for exceeding the
+// configured inbound message rate.
+const QUICRateLimitCode = 1008
+
 // Config defines the endpoints. A zero Transports value selects both.
 // Certificate must remain valid and unchanged for the lifetime of the server.
 type Config struct {
@@ -49,8 +58,8 @@ type Options = SessionOptions[string]
 // BinaryOptions configures a binary listener.
 type BinaryOptions = SessionOptions[[]byte]
 
-// SessionOptions configures callbacks and per-connection resource limits. Callbacks
-// run in order on a single connection and concurrently across connections.
+// SessionOptions configures admission, callbacks and resource limits. Session
+// callbacks run in order per connection and concurrently across connections.
 // Return an error to close the current connection. Respect context cancellation.
 type SessionOptions[T Payload] struct {
 	// NewProcessor runs once before OnConnect. A nil factory leaves messages
@@ -58,13 +67,28 @@ type SessionOptions[T Payload] struct {
 	NewProcessor func(context.Context, ConnectionInfo) (Processor[T], error)
 	// RequireProcessor rejects startup if NewProcessor is missing.
 	RequireProcessor bool
+	// AllowHandshake optionally filters new connections before global rate
+	// accounting. The address may be unverified. Calls may overlap and repeat
+	// for a refused attempt. Return immediately without blocking. A panic or
+	// false result rejects the handshake.
+	AllowHandshake func(net.Addr) bool
+	// MaxPendingHandshakes caps simultaneous pre-admission handshakes across
+	// both listeners. Zero leaves the count unlimited.
+	MaxPendingHandshakes int
+	// HandshakesPerSecond sets the shared rate of new handshakes. Zero disables it.
+	HandshakesPerSecond int
+	// HandshakeBurst sets the initial and maximum allowance (default one second).
+	HandshakeBurst int
+	// HandshakeTimeout is the WSS per-stage and QUIC handshake idle timeout
+	// (default 5s). QUIC also bounds total handshake time to twice this value.
+	HandshakeTimeout time.Duration
 	// MaxConnections bounds simultaneous sessions across both listeners.
 	// Pending streams and upgrades count toward the limit. Zero is unlimited.
 	MaxConnections int
 	// OnConnect may reject a peer before the first message.
 	OnConnect func(context.Context, Channel[T]) error
-	// OnMessage is required. For binary WSS, return or wrap ErrInvalidMessage
-	// to signal an invalid payload with close code 1007.
+	// OnMessage is required. For binary listeners, return or wrap
+	// ErrInvalidMessage to signal an invalid payload with close code 1007.
 	OnMessage func(context.Context, Channel[T], T) error
 	// OnDisconnect runs once per admitted connection. Keep it short.
 	OnDisconnect func(Channel[T])
@@ -76,8 +100,20 @@ type SessionOptions[T Payload] struct {
 	WriteTimeout time.Duration
 	// StreamOpenTimeout bounds the wait for a QUIC stream (default 10s).
 	StreamOpenTimeout time.Duration
-	// FrameReadTimeout begins when a QUIC message starts (default 10s).
+	// FirstMessageTimeout bounds the wait for a complete first message after
+	// WSS upgrade or QUIC acceptance, including stream opening. Zero disables it.
+	FirstMessageTimeout time.Duration
+	// IdleTimeout bounds the interval between complete inbound messages.
+	// Control frames do not reset it. Zero disables it.
+	IdleTimeout time.Duration
+	// FrameReadTimeout bounds a message from the first byte until completion
+	// on either transport, including fragmented WebSocket messages (default 10s).
 	FrameReadTimeout time.Duration
+	// MessagesPerSecond limits inbound messages per connection. Exceeding
+	// the allowance closes the connection with code 1008. Zero disables it.
+	MessagesPerSecond int
+	// MessageBurst sets the initial and maximum allowance (default one second).
+	MessageBurst int
 	// DrainTimeout bounds final delivery after a QUIC peer's FIN (default 3s).
 	DrainTimeout time.Duration
 }
@@ -133,8 +169,16 @@ func (o *SessionOptions[T]) prepare() error {
 	if o.OnMessage == nil {
 		return errors.New("realtime: OnMessage required")
 	}
-	if o.MaxConnections < 0 || o.MaxPendingSends < 0 || o.WriteTimeout < 0 || o.FrameReadTimeout < 0 || o.StreamOpenTimeout < 0 || o.DrainTimeout < 0 {
+	if o.MaxConnections < 0 || o.MaxPendingSends < 0 || o.MaxPendingHandshakes < 0 ||
+		o.WriteTimeout < 0 || o.FrameReadTimeout < 0 || o.StreamOpenTimeout < 0 || o.DrainTimeout < 0 ||
+		o.HandshakeTimeout < 0 || o.FirstMessageTimeout < 0 || o.IdleTimeout < 0 {
 		return errors.New("realtime: negative capacity or timeout")
+	}
+	if !validRate(o.HandshakesPerSecond, o.HandshakeBurst) || !validRate(o.MessagesPerSecond, o.MessageBurst) {
+		return errors.New("realtime: invalid rate or burst")
+	}
+	if o.HandshakeTimeout == 0 {
+		o.HandshakeTimeout = 5 * time.Second
 	}
 	if o.MaxPendingSends == 0 {
 		o.MaxPendingSends = 32

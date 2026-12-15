@@ -15,6 +15,7 @@ import (
 
 	"github.com/8kgame/realtime-go"
 	"github.com/gorilla/websocket"
+	"github.com/quic-go/quic-go"
 )
 
 func TestBinaryVarintCodec(t *testing.T) {
@@ -296,5 +297,91 @@ func TestBinaryProcessors(t *testing.T) {
 	waitFor(t, func() bool { return closed.Load() == 2 })
 	if stats := s.Stats(); stats.MessagesReceived != 2 || stats.MessagesSent != 1 || stats.ProcessingFailures != 2 {
 		t.Fatalf("unexpected processor stats %+v", stats)
+	}
+}
+
+func requireQUICClose(t *testing.T, c *quic.Conn, code quic.ApplicationErrorCode) {
+	t.Helper()
+	select {
+	case <-c.Context().Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing QUIC application close")
+	}
+	err := context.Cause(c.Context())
+	var app *quic.ApplicationError
+	if !errors.As(err, &app) || !app.Remote || app.ErrorCode != code || app.ErrorMessage != "" {
+		t.Fatalf("expected remote close %d without details, got %v", code, err)
+	}
+}
+
+func TestBinaryQUICInvalidMessage(t *testing.T) {
+	cfg, roots := loopbackConfig()
+	cfg.Transports = realtime.QUIC
+	s, err := realtime.ListenBinary(cfg, func(o *realtime.BinaryOptions) {
+		o.FrameReadTimeout = 200 * time.Millisecond
+		o.OnMessage = func(_ context.Context, _ realtime.BinaryConnection, b []byte) error {
+			switch len(b) {
+			case 0:
+				return realtime.ErrInvalidMessage
+			case 1:
+				return errors.Join(errors.New("example detail"), realtime.ErrInvalidMessage)
+			default:
+				return errors.New("other failure")
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve(t, s)
+	for _, tc := range []struct {
+		name      string
+		data      []byte
+		fin       bool
+		code      quic.ApplicationErrorCode
+		delivered uint64
+	}{
+		{"direct", []byte{0}, false, 1007, 1},
+		{"wrapped", []byte{1, 2}, false, 1007, 1},
+		{"unrelated", []byte{2, 1, 2}, false, 0, 1},
+		{"nonminimal", []byte{0x80, 0}, false, 1007, 0},
+		{"oversized", binary.AppendUvarint(nil, realtime.MaxMessageBytes+1), false, 1007, 0},
+		{"truncated length", []byte{0x80}, true, 1007, 0},
+		{"truncated body", []byte{2, 1}, true, 1007, 0},
+		{"read timeout", []byte{2, 1}, false, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, stream := openStream(t, s.Addr(), roots, realtime.DefaultBinaryProtocol)
+			before := s.Stats().MessagesReceived
+			if _, err := stream.Write(tc.data); err != nil {
+				t.Fatal(err)
+			}
+			if tc.fin {
+				if err := stream.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			requireQUICClose(t, c, tc.code)
+			if got := s.Stats().MessagesReceived - before; got != tc.delivered {
+				t.Fatalf("dispatched %d messages, want %d", got, tc.delivered)
+			}
+		})
+	}
+}
+
+func TestTextQUICKeepsDefaultCloseCode(t *testing.T) {
+	cfg, roots := loopbackConfig()
+	cfg.Transports = realtime.QUIC
+	s := startServer(t, cfg, func(o *realtime.Options) {
+		o.OnMessage = func(context.Context, realtime.Connection, string) error {
+			return realtime.ErrInvalidMessage
+		}
+	})
+	for _, input := range [][]byte{{0}, {1, 0xff}} {
+		c, stream := openStream(t, s.Addr(), roots, realtime.DefaultProtocol)
+		if _, err := stream.Write(input); err != nil {
+			t.Fatal(err)
+		}
+		requireQUICClose(t, c, 0)
 	}
 }

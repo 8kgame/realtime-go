@@ -48,7 +48,7 @@ type connection[T Payload] struct {
 	done       chan struct{}
 	once       sync.Once
 	writer     chan struct{}
-	draining   atomic.Bool
+	drain      chan struct{}
 	pending    atomic.Int32
 	maxPending int32
 	timeout    time.Duration
@@ -60,7 +60,7 @@ type connection[T Payload] struct {
 func newConnection[T Payload](id uint64, name string, w wire[T], opts *SessionOptions[T], metrics *counters) *connection[T] {
 	return &connection[T]{
 		id: id, transport: name, channel: w,
-		done: make(chan struct{}), writer: make(chan struct{}, 1),
+		done: make(chan struct{}), drain: make(chan struct{}), writer: make(chan struct{}, 1),
 		maxPending: opts.MaxPendingSends, timeout: opts.WriteTimeout, counters: metrics,
 	}
 }
@@ -68,22 +68,35 @@ func newConnection[T Payload](id uint64, name string, w wire[T], opts *SessionOp
 func (c *connection[T]) ID() uint64        { return c.id }
 func (c *connection[T]) Transport() string { return c.transport }
 
-func (c *connection[T]) close() {
+func (c *connection[T]) close() { c.closeWith(c.channel.close) }
+
+func (c *connection[T]) closeWith(closeWire func()) {
 	c.once.Do(func() {
 		close(c.done)
 		if c.cancel != nil {
 			c.cancel()
 		}
-		c.channel.close()
+		closeWire()
 	})
 }
 
 func (c *connection[T]) ready(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+	if err := c.live(ctx); err != nil {
 		return err
 	}
-	if c.draining.Load() {
+	select {
+	case <-c.drain:
 		return ErrClosed
+	default:
+		return nil
+	}
+}
+
+// Once admitted, a writer may finish after a peer FIN. A full close or
+// caller cancellation still interrupts it.
+func (c *connection[T]) live(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	select {
 	case <-c.done:
@@ -108,6 +121,8 @@ func (c *connection[T]) acquire(ctx context.Context, deadline time.Time) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-c.done:
+		return ErrClosed
+	case <-c.drain:
 		return ErrClosed
 	case <-timer.C:
 		return context.DeadlineExceeded
@@ -149,10 +164,17 @@ func (c *connection[T]) Send(ctx context.Context, msg T) error {
 			c.close()
 			return err
 		}
-		if err := c.ready(ctx); err != nil {
+		if err := c.live(ctx); err != nil {
 			c.close()
 			return err
 		}
+	}
+	// Gorilla applies its socket deadline only after acquiring its internal
+	// write lock. Interrupt a blocked control frame at the same deadline.
+	if _, ok := c.channel.(wsWire[T]); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
 	}
 	err := c.channel.SetWriteDeadline(deadline)
 	if err == nil {
@@ -183,7 +205,7 @@ func (c *connection[T]) Send(ctx context.Context, msg T) error {
 // A peer can finish sending and still be reading a response. Finish the
 // active write, send a FIN and keep the connection alive for retransmissions.
 func (c *connection[T]) finishStream(ctx context.Context, stream io.Closer, timeout time.Duration) {
-	c.draining.Store(true)
+	close(c.drain)
 	drain, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	select {

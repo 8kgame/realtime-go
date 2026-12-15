@@ -2,9 +2,7 @@ package realtime
 
 import (
 	"context"
-	"errors"
 	"io"
-	"net"
 	"time"
 	"unicode/utf8"
 
@@ -12,9 +10,27 @@ import (
 	"github.com/quic-go/quic-go"
 )
 
+func (c *connection[T]) invalidMessage() {
+	var zero T
+	if _, binary := any(zero).([]byte); !binary {
+		return
+	}
+	c.rejectMessage(QUICInvalidMessageCode)
+}
+
+func (c *connection[T]) rejectMessage(code int) {
+	switch w := c.channel.(type) {
+	case wsWire[T]:
+		w.sendClose(code)
+	case quicWire[T]:
+		c.closeWith(func() { _ = w.conn.CloseWithError(quic.ApplicationErrorCode(code), "") })
+	}
+}
+
 type wsWire[T Payload] struct {
 	*websocket.Conn
 	controlTimeout time.Duration
+	input          *wsInput
 }
 
 // A control frame can be sent concurrently with reads and writes. Bound this
@@ -32,9 +48,20 @@ func (w wsWire[T]) messageType() int {
 }
 
 func (w wsWire[T]) close() { _ = w.Close() }
-func (w wsWire[T]) read() (T, error) {
+func (w wsWire[T]) read() (msg T, err error) {
 	var zero T
-	kind, data, err := w.ReadMessage()
+	w.input.between = *w.input.reads
+	w.input.inMessage = false
+	if err := w.input.awaitHeader(); err != nil {
+		return zero, err
+	}
+	defer w.input.reads.finish(&err)
+	kind, reader, err := w.NextReader()
+	if err != nil {
+		return zero, err
+	}
+	w.input.inMessage = true
+	data, err := io.ReadAll(reader)
 	if err != nil {
 		return zero, err
 	}
@@ -84,33 +111,29 @@ func (w wsWire[T]) watch(ctx context.Context, cancel context.CancelFunc) (func()
 
 type quicWire[T Payload] struct {
 	*quic.Stream
-	conn         *quic.Conn
-	codec        Codec[T]
-	frameTimeout time.Duration
+	conn  *quic.Conn
+	codec Codec[T]
+	reads *readLimits
 }
 
 func (q quicWire[T]) close() { _ = q.conn.CloseWithError(0, "") }
 
-var errFrameTimeout = errors.New("realtime: message read timed out")
-
 func (q quicWire[T]) read() (msg T, err error) {
 	var zero T
-	// Start the absolute read deadline with the first byte. A quiet stream
-	// does not need a periodic application timer.
+	if err := q.SetReadDeadline(q.reads.deadline); err != nil {
+		return zero, err
+	}
+	defer q.reads.finish(&err)
 	var first [1]byte
 	if _, err = q.Peek(first[:]); err != nil {
 		return zero, err
 	}
-	if err = q.SetReadDeadline(time.Now().Add(q.frameTimeout)); err != nil {
+	if err = q.SetReadDeadline(q.reads.beginFrame()); err != nil {
 		return zero, err
 	}
 	defer codecGuard(&err)
 	msg, err = q.codec.ReadMessage(q.Stream)
 	if err != nil {
-		var timeout net.Error
-		if errors.As(err, &timeout) && timeout.Timeout() {
-			return zero, errFrameTimeout
-		}
 		if err == io.EOF {
 			return zero, io.ErrUnexpectedEOF
 		}
@@ -119,7 +142,7 @@ func (q quicWire[T]) read() (msg T, err error) {
 	if !valid(msg) {
 		return zero, ErrInvalidMessage
 	}
-	return msg, q.SetReadDeadline(time.Time{})
+	return msg, nil
 }
 
 func (q quicWire[T]) write(msg T) (err error) {

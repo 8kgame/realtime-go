@@ -17,15 +17,17 @@ import (
 
 // Server owns its listeners and the connections admitted by Serve.
 type Server struct {
-	addr           string
-	path           string
-	dispatch       sessionDispatcher
-	maxConnections int
-	tcp            net.Listener
-	udp            *quic.Listener
-	transport      *quic.Transport
-	next           atomic.Uint64
-	counters       counters
+	addr             string
+	path             string
+	dispatch         sessionDispatcher
+	maxConnections   int
+	handshakeTimeout time.Duration
+	handshakes       *handshakeGate
+	tcp              net.Listener
+	udp              *quic.Listener
+	transport        *quic.Transport
+	next             atomic.Uint64
+	counters         counters
 
 	mu       sync.Mutex
 	cancel   context.CancelFunc
@@ -85,16 +87,30 @@ func listen[T Payload](cfg Config, codec, defaultCodec Codec[T], configure []fun
 			apply(&opts)
 		}
 	}
+	controlHandshakes := opts.MaxPendingHandshakes > 0 || opts.HandshakesPerSecond > 0 ||
+		opts.AllowHandshake != nil || opts.HandshakeTimeout != 0
 	if err := opts.prepare(); err != nil {
 		return nil, err
 	}
-	s := &Server{addr: cfg.Addr, path: cfg.WebSocketPath, maxConnections: opts.MaxConnections}
+	s := &Server{
+		addr: cfg.Addr, path: cfg.WebSocketPath, maxConnections: opts.MaxConnections,
+		handshakeTimeout: opts.HandshakeTimeout,
+	}
+	if controlHandshakes {
+		s.handshakes = &handshakeGate{
+			limit: int64(opts.MaxPendingHandshakes), filter: opts.AllowHandshake,
+			quota: newBucket(opts.HandshakesPerSecond, opts.HandshakeBurst), metrics: &s.counters,
+		}
+	}
 	s.dispatch = &sessionHandler[T]{Server: s, opts: opts, codec: codec}
 	tc := &tls.Config{Certificates: []tls.Certificate{cfg.Certificate}}
 	if cfg.Transports&WSS != 0 {
 		tcp, err := net.Listen("tcp", cfg.Addr)
 		if err != nil {
 			return nil, err
+		}
+		if s.handshakes != nil {
+			tcp = handshakeListener{Listener: tcp, gate: s.handshakes}
 		}
 		s.tcp = tls.NewListener(tcp, tc)
 		s.addr = tcp.Addr().String()
@@ -116,9 +132,19 @@ func (s *Server) listenQUIC(tc *tls.Config) error {
 	}
 	s.addr = packet.LocalAddr().String()
 	s.transport = &quic.Transport{Conn: packet}
+	if h := s.handshakes; h != nil {
+		s.transport.ConnContext = h.quicContext
+		if h.limit > 0 {
+			// Request address validation only near the pending limit.
+			s.transport.VerifySourceAddress = func(net.Addr) bool {
+				return h.metrics.pendingHandshakes.Load() >= h.limit-h.limit/4
+			}
+		}
+	}
 	// Keep the single stream's credit until the connection closes, including
 	// the period in which the peer is reading a final reply.
 	s.udp, err = s.transport.Listen(tc, &quic.Config{
+		HandshakeIdleTimeout:       s.handshakeTimeout,
 		MaxIncomingStreams:         1,
 		MaxIncomingUniStreams:      -1,
 		RequireStreamCreditRelease: true,
@@ -191,8 +217,17 @@ func (s *Server) Serve(parent context.Context) error {
 	if s.tcp != nil {
 		hs = &http.Server{
 			Handler:           s.dispatch.handler(ctx),
-			ReadHeaderTimeout: 5 * time.Second,
+			ReadHeaderTimeout: s.handshakeTimeout,
 			BaseContext:       func(net.Listener) context.Context { return ctx },
+		}
+		if s.handshakes != nil {
+			// Include fallback requests, rejected upgrades and unread bodies
+			// drained by net/http after the handler returns.
+			hs.ConnState = finishUpgrade
+			hs.ReadTimeout = s.handshakeTimeout
+			hs.WriteTimeout = s.handshakeTimeout
+			hs.IdleTimeout = s.handshakeTimeout
+			hs.ErrorLog = boundedHTTPLog()
 		}
 		count++
 		go func() { exits <- hs.Serve(s.tcp) }()
@@ -247,7 +282,7 @@ func (s *Server) leave() {
 }
 
 func (s *sessionHandler[T]) handler(ctx context.Context) http.Handler {
-	upgrader := websocket.Upgrader{HandshakeTimeout: 5 * time.Second}
+	upgrader := websocket.Upgrader{HandshakeTimeout: s.opts.HandshakeTimeout}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != s.path {
 			s.opts.Fallback.ServeHTTP(w, r)
@@ -258,12 +293,14 @@ func (s *sessionHandler[T]) handler(ctx context.Context) http.Handler {
 			return
 		}
 		defer s.leave()
-		c, err := upgrader.Upgrade(w, r, nil)
+		upgrade := &upgradeWriter{ResponseWriter: w}
+		c, err := upgrader.Upgrade(upgrade, r, nil)
 		if err != nil {
 			return
 		}
 		c.SetReadLimit(MaxMessageBytes)
-		s.handle(ctx, "wss", wsWire[T]{Conn: c, controlTimeout: min(s.opts.WriteTimeout, time.Second)})
+		upgrade.input.watch(c, s.readLimits())
+		s.handle(ctx, "wss", wsWire[T]{Conn: c, controlTimeout: min(s.opts.WriteTimeout, time.Second), input: upgrade.input})
 	})
 }
 
@@ -272,6 +309,9 @@ func (s *Server) accept(ctx context.Context) error {
 		conn, err := s.udp.Accept(ctx)
 		if err != nil {
 			return err
+		}
+		if s.handshakes != nil {
+			s.handshakes.accepted(conn.Context())
 		}
 		if !s.admit() {
 			_ = conn.CloseWithError(0, "")
@@ -287,17 +327,22 @@ func (s *Server) accept(ctx context.Context) error {
 
 func (s *sessionHandler[T]) openStream(ctx context.Context, conn *quic.Conn) {
 	defer s.leave()
-	opening, stop := context.WithTimeout(ctx, s.opts.StreamOpenTimeout)
+	reads := s.readLimits()
+	deadline, counter := time.Now().Add(s.opts.StreamOpenTimeout), &s.counters.openTimeouts
+	if !reads.deadline.IsZero() && reads.deadline.Before(deadline) {
+		deadline, counter = reads.deadline, reads.counter
+	}
+	opening, stop := context.WithDeadline(ctx, deadline)
 	stream, err := conn.AcceptStream(opening)
 	stop()
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			s.counters.openTimeouts.Add(1)
+			counter.Add(1)
 		}
 		_ = conn.CloseWithError(0, "")
 		return
 	}
-	s.handle(ctx, "quic", quicWire[T]{Stream: stream, conn: conn, codec: s.codec, frameTimeout: s.opts.FrameReadTimeout})
+	s.handle(ctx, "quic", quicWire[T]{Stream: stream, conn: conn, codec: s.codec, reads: reads})
 }
 
 func (s *sessionHandler[T]) handle(parent context.Context, transport string, w wire[T]) {
@@ -309,7 +354,7 @@ func (s *sessionHandler[T]) handle(parent context.Context, transport string, w w
 		defer detach()
 		// A remote stop ends this stream, but a local FIN must allow draining.
 		unwatch := context.AfterFunc(q.Stream.Context(), func() {
-			if !c.draining.Load() {
+			if !errors.Is(context.Cause(q.Stream.Context()), quic.ErrStreamClosed) {
 				cancel()
 			}
 		})
@@ -348,20 +393,26 @@ func (s *sessionHandler[T]) handle(parent context.Context, transport string, w w
 	}
 	accepted = true
 	s.counters.active.Add(1)
+	quota := newBucket(s.opts.MessagesPerSecond, s.opts.MessageBurst)
 	for ctx.Err() == nil {
 		msg, err := read()
 		if err != nil {
 			if q, ok := w.(quicWire[T]); ok && ctx.Err() == nil {
-				if err == io.EOF {
+				switch {
+				case err == io.EOF:
 					c.finishStream(ctx, q.Stream, s.opts.DrainTimeout)
-				}
-				if errors.Is(err, errFrameTimeout) {
-					s.counters.frameTimeouts.Add(1)
+				case errors.Is(err, ErrInvalidMessage), errors.Is(err, io.ErrUnexpectedEOF):
+					c.invalidMessage()
 				}
 			}
 			return
 		}
 		if ctx.Err() != nil {
+			return
+		}
+		if quota.rate > 0 && !quota.allow(time.Now()) {
+			s.counters.rateLimitRejections.Add(1)
+			c.rejectMessage(QUICRateLimitCode)
 			return
 		}
 		if p := c.processor; p != nil {
@@ -373,10 +424,8 @@ func (s *sessionHandler[T]) handle(parent context.Context, transport string, w w
 		s.counters.received.Add(1)
 		if s.counters.invoke(func() error {
 			err := s.opts.OnMessage(ctx, c, msg)
-			if err != nil {
-				if ws, ok := w.(wsWire[T]); ok && ws.messageType() == websocket.BinaryMessage && errors.Is(err, ErrInvalidMessage) {
-					ws.sendClose(websocket.CloseInvalidFramePayloadData)
-				}
+			if errors.Is(err, ErrInvalidMessage) {
+				c.invalidMessage()
 			}
 			return err
 		}) != nil {
