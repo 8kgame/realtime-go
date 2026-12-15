@@ -69,7 +69,7 @@ func binaryEcho(cfg realtime.Config) (*realtime.Server, error) {
 | `realtime.WSS` | TCP only | Connect a WebSocket to `/ws` over HTTPS and send messages of the configured type. |
 | `realtime.QUIC \| realtime.WSS` or zero | UDP and TCP on the same port | Both clients share the same callback API. |
 
-Dual mode requires both binds to succeed. If one fails, the server releases the other. With an ephemeral port, read the selected address from `server.Addr()`. A client that prefers QUIC can try WSS when UDP is unavailable. The client controls this policy. A new connection gets a new ID and never inherits pending messages.
+Dual mode requires both binds to succeed. If one fails, the server releases the other. With port zero, a TCP port may already be occupied on UDP. In that case the server releases TCP and tries up to eight candidates in total. A fixed port is never changed. Read the selected address from `server.Addr()`. A client that prefers QUIC can try WSS when UDP is unavailable. The client controls this policy. A new connection gets a new ID and never inherits pending messages.
 
 The default QUIC application protocol for text is `realtime.DefaultProtocol`. Each connection uses one client-initiated bidirectional stream. Use `realtime.VarintCodec{}` to read and write messages. It prefixes the UTF-8 payload with its byte length as an unsigned base-128 varint. A host may supply its own concurrency-safe `StreamCodec` together with a distinct `QUICProtocol`. Bound allocations in the codec and consume exactly one message per read. The payload limit is 64 KiB on both transports.
 

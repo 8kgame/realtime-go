@@ -179,3 +179,36 @@ func TestDrainRejectsQueuedSendBeforeWriterReturns(t *testing.T) {
 		<-c.writer
 	})
 }
+
+// The remote reader can finish and close the session after the last byte
+// has been written but before Send regains control.
+type completedWire struct {
+	memoryWire
+	cancel context.CancelFunc
+}
+
+func (w *completedWire) write(msg string) error {
+	if err := w.memoryWire.write(msg); err != nil {
+		return err
+	}
+	w.cancel()
+	return nil
+}
+
+func TestCompletedWriteSurvivesConcurrentClose(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	w := &completedWire{cancel: cancel}
+	c := testConnection(w)
+	defer c.close()
+	err := c.Send(ctx, "last")
+	if got, readErr := (VarintCodec{}).ReadMessage(&w.output); readErr != nil || got != "last" {
+		t.Fatalf("incomplete message %q: %v", got, readErr)
+	}
+	if err != nil || c.counters.sent.Load() != 1 || c.counters.writeFailures.Load() != 0 {
+		t.Fatalf("fully written message counted as failure: %v", err)
+	}
+	if err := c.Send(t.Context(), "late"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("retired connection still usable: %v", err)
+	}
+}

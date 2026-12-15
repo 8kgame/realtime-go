@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -104,32 +105,53 @@ func listen[T Payload](cfg Config, codec, defaultCodec Codec[T], configure []fun
 	}
 	s.dispatch = &sessionHandler[T]{Server: s, opts: opts, codec: codec}
 	tc := &tls.Config{Certificates: []tls.Certificate{cfg.Certificate}}
-	if cfg.Transports&WSS != 0 {
-		tcp, err := net.Listen("tcp", cfg.Addr)
-		if err != nil {
-			return nil, err
-		}
+	tcp, packet, err := bindListeners(cfg.Addr, cfg.Transports, net.Listen)
+	if err != nil {
+		return nil, err
+	}
+	if tcp != nil {
 		if s.handshakes != nil {
 			tcp = handshakeListener{Listener: tcp, gate: s.handshakes}
 		}
 		s.tcp = tls.NewListener(tcp, tc)
 		s.addr = tcp.Addr().String()
 	}
-	if cfg.Transports&QUIC != 0 {
+	if packet != nil {
 		qc := tc.Clone()
 		qc.NextProtos = []string{cfg.QUICProtocol}
-		if err := s.listenQUIC(qc); err != nil {
+		if err := s.listenQUIC(qc, packet); err != nil {
 			return nil, errors.Join(err, s.release())
 		}
 	}
 	return s, nil
 }
 
-func (s *Server) listenQUIC(tc *tls.Config) error {
-	packet, err := net.ListenPacket("udp", s.addr)
-	if err != nil {
-		return err
+// TCP and UDP allocate ephemeral ports independently. Keep the first
+// listener reserved until we acquire the matching port on the other network.
+// Only an explicitly ephemeral address allows trying another candidate.
+func bindListeners(addr string, modes Transport, listen func(string, string) (net.Listener, error)) (net.Listener, net.PacketConn, error) {
+	if modes&WSS == 0 {
+		packet, err := net.ListenPacket("udp", addr)
+		return nil, packet, err
 	}
+	_, port, _ := net.SplitHostPort(addr)
+	for attempt := 1; ; attempt++ {
+		tcp, err := listen("tcp", addr)
+		if err != nil || modes&QUIC == 0 {
+			return tcp, nil, err
+		}
+		packet, err := net.ListenPacket("udp", tcp.Addr().String())
+		if err == nil {
+			return tcp, packet, nil
+		}
+		closeErr := tcp.Close()
+		if closeErr != nil || port != "0" || attempt >= 8 || !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, nil, errors.Join(err, closeErr)
+		}
+	}
+}
+
+func (s *Server) listenQUIC(tc *tls.Config, packet net.PacketConn) error {
 	s.addr = packet.LocalAddr().String()
 	s.transport = &quic.Transport{Conn: packet}
 	if h := s.handshakes; h != nil {
@@ -143,6 +165,7 @@ func (s *Server) listenQUIC(tc *tls.Config) error {
 	}
 	// Keep the single stream's credit until the connection closes, including
 	// the period in which the peer is reading a final reply.
+	var err error
 	s.udp, err = s.transport.Listen(tc, &quic.Config{
 		HandshakeIdleTimeout:       s.handshakeTimeout,
 		MaxIncomingStreams:         1,

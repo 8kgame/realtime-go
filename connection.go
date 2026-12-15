@@ -183,8 +183,9 @@ func (c *connection[T]) Send(ctx context.Context, msg T) error {
 		stop := context.AfterFunc(ctx, c.close)
 		err = c.channel.write(msg)
 		if !stop() {
+			// Retire the connection, but preserve a completed write. A
+			// peer can read the final message and close before we return.
 			c.close()
-			err = ctx.Err()
 		}
 	}
 	if err != nil {
