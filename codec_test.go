@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -78,5 +79,30 @@ func TestSendPreconditions(t *testing.T) {
 	}
 	if w.output.Len() != 0 {
 		t.Fatal("rejected send wrote data")
+	}
+}
+
+func TestIndependentCodecStorage(t *testing.T) {
+	type readerOnly struct{ io.Reader }
+	for _, size := range []int{1, 127, 128, 1024, 1025, 8192, 8193, MaxMessageBytes} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			t.Parallel()
+			codec := VarintCodec{}
+			var wire bytes.Buffer
+			original := strings.Repeat("v", size)
+			if err := codec.WriteMessage(&wire, original); err != nil {
+				t.Fatal(err)
+			}
+			got, err := codec.ReadMessage(readerOnly{&wire})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := codec.WriteMessage(&wire, strings.Repeat("z", size)); err != nil {
+				t.Fatal(err)
+			}
+			if got != original {
+				t.Fatal("previous message changed after buffer reuse")
+			}
+		})
 	}
 }

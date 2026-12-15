@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -23,12 +24,42 @@ type StreamCodec interface {
 // base-128 varint. It is the default QUIC codec. It can also be used by clients.
 type VarintCodec struct{}
 
-type byteReader struct{ io.Reader }
+// Borrow scratch space for a single operation. Clear the used region before
+// returning it to a size-specific pool shared by all connections.
+type scratch struct {
+	pool *sync.Pool
+	data []byte
+}
 
-func (r byteReader) ReadByte() (byte, error) {
-	var one [1]byte
-	_, err := io.ReadFull(r.Reader, one[:])
-	return one[0], err
+var smallFrames, mediumFrames, largeFrames sync.Pool
+
+func borrowFrame(size int) *scratch {
+	pool, capacity := &smallFrames, 1024
+	switch {
+	case size > 8192:
+		pool, capacity = &largeFrames, MaxMessageBytes
+	case size > 1024:
+		pool, capacity = &mediumFrames, 8192
+	}
+	if cached := pool.Get(); cached != nil {
+		return cached.(*scratch)
+	}
+	return &scratch{pool: pool, data: make([]byte, capacity+binary.MaxVarintLen64)}
+}
+
+func (buf *scratch) release(used int) {
+	clear(buf.data[:used])
+	buf.pool.Put(buf)
+}
+
+type byteReader struct {
+	io.Reader
+	one [1]byte
+}
+
+func (r *byteReader) ReadByte() (byte, error) {
+	_, err := io.ReadFull(r.Reader, r.one[:])
+	return r.one[0], err
 }
 
 func valid(text string) bool {
@@ -36,14 +67,23 @@ func valid(text string) bool {
 }
 
 func (VarintCodec) ReadMessage(r io.Reader) (string, error) {
-	n, err := binary.ReadUvarint(byteReader{r})
+	br, ok := r.(io.ByteReader)
+	if !ok {
+		br = &byteReader{Reader: r}
+	}
+	n, err := binary.ReadUvarint(br)
 	if err != nil {
 		return "", err
 	}
 	if n > MaxMessageBytes {
 		return "", ErrInvalidMessage
 	}
-	data := make([]byte, int(n))
+	if n == 0 {
+		return "", nil
+	}
+	buf := borrowFrame(int(n))
+	defer buf.release(int(n))
+	data := buf.data[:n]
 	if _, err = io.ReadFull(r, data); err != nil {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
@@ -60,9 +100,10 @@ func (VarintCodec) WriteMessage(w io.Writer, text string) error {
 	if !valid(text) {
 		return ErrInvalidMessage
 	}
-	buf := make([]byte, 0, binary.MaxVarintLen64+len(text))
-	buf = binary.AppendUvarint(buf, uint64(len(text)))
+	frame := borrowFrame(len(text))
+	buf := binary.AppendUvarint(frame.data[:0], uint64(len(text)))
 	buf = append(buf, text...)
+	defer frame.release(len(buf))
 	n, err := w.Write(buf)
 	if err == nil && n != len(buf) {
 		return io.ErrShortWrite

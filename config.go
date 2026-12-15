@@ -43,6 +43,14 @@ type Config struct {
 // run in order on a single connection and concurrently across connections.
 // Return an error to close the current connection. Respect context cancellation.
 type Options struct {
+	// NewProcessor runs once before OnConnect. A nil factory leaves text
+	// unchanged. An error or incomplete pair rejects the connection.
+	NewProcessor func(context.Context, ConnectionInfo) (MessageProcessor, error)
+	// RequireProcessor rejects startup if NewProcessor is missing.
+	RequireProcessor bool
+	// MaxConnections bounds simultaneous sessions across both listeners.
+	// Pending streams and upgrades count toward the limit. Zero is unlimited.
+	MaxConnections int
 	// OnConnect may reject a peer before the first message.
 	OnConnect func(context.Context, Connection) error
 	// OnMessage is required.
@@ -101,11 +109,14 @@ func (c *Config) prepare() error {
 }
 
 func (o *Options) prepare() error {
+	if o.RequireProcessor && o.NewProcessor == nil {
+		return errors.New("realtime: required message processor is missing")
+	}
 	if o.OnMessage == nil {
 		return errors.New("realtime: OnMessage required")
 	}
-	if o.MaxPendingSends < 0 || o.WriteTimeout < 0 || o.FrameReadTimeout < 0 || o.StreamOpenTimeout < 0 || o.DrainTimeout < 0 {
-		return errors.New("realtime: negative send capacity or timeout")
+	if o.MaxConnections < 0 || o.MaxPendingSends < 0 || o.WriteTimeout < 0 || o.FrameReadTimeout < 0 || o.StreamOpenTimeout < 0 || o.DrainTimeout < 0 {
+		return errors.New("realtime: negative capacity or timeout")
 	}
 	if o.MaxPendingSends == 0 {
 		o.MaxPendingSends = 32

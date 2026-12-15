@@ -31,6 +31,7 @@ type Server struct {
 	cancel   context.CancelFunc
 	closing  bool
 	sessions sync.WaitGroup
+	reserved int
 }
 
 // Listen reserves the requested sockets. Both transports use the same port,
@@ -190,8 +191,20 @@ func (s *Server) admit() bool {
 	if s.closing {
 		return false
 	}
+	if s.opts.MaxConnections > 0 && s.reserved >= s.opts.MaxConnections {
+		s.counters.capacityRejections.Add(1)
+		return false
+	}
+	s.reserved++
 	s.sessions.Add(1)
 	return true
+}
+
+func (s *Server) leave() {
+	s.mu.Lock()
+	s.reserved--
+	s.mu.Unlock()
+	s.sessions.Done()
 }
 
 func (s *Server) handler(ctx context.Context) http.Handler {
@@ -202,10 +215,10 @@ func (s *Server) handler(ctx context.Context) http.Handler {
 			return
 		}
 		if !s.admit() {
-			http.Error(w, "stopping", http.StatusServiceUnavailable)
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		defer s.sessions.Done()
+		defer s.leave()
 		c, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -223,14 +236,18 @@ func (s *Server) accept(ctx context.Context) error {
 		}
 		if !s.admit() {
 			_ = conn.CloseWithError(0, "")
-			return nil
+			// Capacity is shared across listeners. Reject only this peer.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			continue
 		}
 		go s.openStream(ctx, conn)
 	}
 }
 
 func (s *Server) openStream(ctx context.Context, conn *quic.Conn) {
-	defer s.sessions.Done()
+	defer s.leave()
 	opening, stop := context.WithTimeout(ctx, s.opts.StreamOpenTimeout)
 	stream, err := conn.AcceptStream(opening)
 	stop()
@@ -247,6 +264,7 @@ func (s *Server) openStream(ctx context.Context, conn *quic.Conn) {
 func (s *Server) handle(parent context.Context, transport string, w wire) {
 	ctx, cancel := context.WithCancel(parent)
 	c := newConnection(s.next.Add(1), transport, w, &s.opts, &s.counters)
+	c.cancel = cancel
 	if q, ok := w.(quicWire); ok {
 		detach := context.AfterFunc(q.conn.Context(), cancel)
 		defer detach()
@@ -272,17 +290,21 @@ func (s *Server) handle(parent context.Context, transport string, w wire) {
 		if readerDone != nil {
 			<-readerDone
 		}
+		c.releaseProcessor()
 		if accepted {
 			s.counters.active.Add(-1)
 			if s.opts.OnDisconnect != nil {
-				_ = s.invoke(func() error { s.opts.OnDisconnect(c); return nil })
+				_ = s.counters.invoke(func() error { s.opts.OnDisconnect(c); return nil })
 			}
 		}
 	}()
+	if ctx.Err() != nil || !s.prepareProcessor(ctx, c) {
+		return
+	}
 	if ctx.Err() != nil {
 		return
 	}
-	if s.opts.OnConnect != nil && s.invoke(func() error { return s.opts.OnConnect(ctx, c) }) != nil {
+	if s.opts.OnConnect != nil && s.counters.invoke(func() error { return s.opts.OnConnect(ctx, c) }) != nil {
 		return
 	}
 	accepted = true
@@ -303,8 +325,14 @@ func (s *Server) handle(parent context.Context, transport string, w wire) {
 		if ctx.Err() != nil {
 			return
 		}
+		if p := c.processor; p != nil {
+			msg, err = p.apply(ctx, p.hooks.Inbound, msg)
+			if err != nil || ctx.Err() != nil {
+				return
+			}
+		}
 		s.counters.received.Add(1)
-		if s.invoke(func() error { return s.opts.OnMessage(ctx, c, msg) }) != nil {
+		if s.counters.invoke(func() error { return s.opts.OnMessage(ctx, c, msg) }) != nil {
 			return
 		}
 	}

@@ -16,13 +16,16 @@ type Stats struct {
 	Backpressure       uint64
 	WriteFailures      uint64
 	CallbackPanics     uint64
+	ProcessingFailures uint64
+	CapacityRejections uint64
 }
 
 type counters struct {
-	active                              atomic.Int64
-	received, sent                      atomic.Uint64
-	openTimeouts, frameTimeouts         atomic.Uint64
-	backpressure, writeFailures, panics atomic.Uint64
+	active                                 atomic.Int64
+	processingFailures, capacityRejections atomic.Uint64
+	received, sent                         atomic.Uint64
+	openTimeouts, frameTimeouts            atomic.Uint64
+	backpressure, writeFailures, panics    atomic.Uint64
 }
 
 // Stats reads independent counters without traversing the active connections.
@@ -37,13 +40,15 @@ func (s *Server) Stats() Stats {
 		Backpressure:       m.backpressure.Load(),
 		WriteFailures:      m.writeFailures.Load(),
 		CallbackPanics:     m.panics.Load(),
+		ProcessingFailures: m.processingFailures.Load(),
+		CapacityRejections: m.capacityRejections.Load(),
 	}
 }
 
-func (s *Server) invoke(f func() error) (err error) {
+func (m *counters) invoke(f func() error) (err error) {
 	defer func() {
 		if recover() != nil {
-			s.counters.panics.Add(1)
+			m.panics.Add(1)
 			err = errors.New("realtime: callback panic")
 		}
 	}()

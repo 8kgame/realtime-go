@@ -46,6 +46,8 @@ type connection struct {
 	maxPending int32
 	timeout    time.Duration
 	counters   *counters
+	processor  *processing
+	cancel     context.CancelFunc
 }
 
 func newConnection(id uint64, name string, w wire, opts *Options, metrics *counters) *connection {
@@ -60,7 +62,13 @@ func (c *connection) ID() uint64        { return c.id }
 func (c *connection) Transport() string { return c.transport }
 
 func (c *connection) close() {
-	c.once.Do(func() { close(c.done); c.channel.close() })
+	c.once.Do(func() {
+		close(c.done)
+		if c.cancel != nil {
+			c.cancel()
+		}
+		c.channel.close()
+	})
 }
 
 func (c *connection) ready(ctx context.Context) error {
@@ -127,6 +135,18 @@ func (c *connection) Send(ctx context.Context, text string) error {
 		return context.DeadlineExceeded
 	}
 
+	if c.processor != nil {
+		var err error
+		text, err = c.processor.outbound(ctx, deadline, text)
+		if err != nil {
+			c.close()
+			return err
+		}
+		if err := c.ready(ctx); err != nil {
+			c.close()
+			return err
+		}
+	}
 	err := c.channel.SetWriteDeadline(deadline)
 	if err == nil {
 		// Cancellation during a write can leave a partial message. Retire this
