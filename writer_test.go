@@ -47,7 +47,7 @@ func TestCancelInterruptsActiveWrite(t *testing.T) {
 	}
 }
 
-func testConnection(w wire) *connection {
+func testConnection(w wire[string]) *connection[string] {
 	return newConnection(1, "quic", w, &Options{MaxPendingSends: 32, WriteTimeout: 10 * time.Second}, &counters{})
 }
 

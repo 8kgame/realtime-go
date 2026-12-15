@@ -17,15 +17,15 @@ import (
 
 // Server owns its listeners and the connections admitted by Serve.
 type Server struct {
-	addr      string
-	path      string
-	codec     StreamCodec
-	opts      Options
-	tcp       net.Listener
-	udp       *quic.Listener
-	transport *quic.Transport
-	next      atomic.Uint64
-	counters  counters
+	addr           string
+	path           string
+	dispatch       sessionDispatcher
+	maxConnections int
+	tcp            net.Listener
+	udp            *quic.Listener
+	transport      *quic.Transport
+	next           atomic.Uint64
+	counters       counters
 
 	mu       sync.Mutex
 	cancel   context.CancelFunc
@@ -34,14 +34,52 @@ type Server struct {
 	reserved int
 }
 
-// Listen reserves the requested sockets. Both transports use the same port,
-// even with port zero. If either bind fails the other is rolled back.
+// The shared server owns admission and shutdown. Only the transport entry
+// points need the concrete message type.
+type sessionDispatcher interface {
+	handler(context.Context) http.Handler
+	openStream(context.Context, *quic.Conn)
+}
+
+type sessionHandler[T Payload] struct {
+	*Server
+	opts  SessionOptions[T]
+	codec Codec[T]
+}
+
+// Listen reserves the requested sockets for UTF-8 text. Both transports share
+// a port, even with port zero. If either bind fails the other is rolled back.
 // Call Serve once, or Close to release an unused server.
 func Listen(cfg Config, configure ...func(*Options)) (*Server, error) {
-	if err := cfg.prepare(); err != nil {
+	return listen(cfg, cfg.Codec, VarintCodec{}, configure)
+}
+
+// ListenBinary serves arbitrary byte slices. WSS requires binary messages.
+// QUIC defaults to DefaultBinaryProtocol and BinaryVarintCodec. As with
+// Listen, call Serve once or release the reserved sockets with Close.
+func ListenBinary(cfg Config, configure ...func(*BinaryOptions)) (*Server, error) {
+	return listen(cfg, nil, BinaryVarintCodec{}, configure)
+}
+
+// ListenBinaryWithCodec uses custom QUIC framing. Supply a distinct QUICProtocol
+// and leave Config.Codec unset. WSS still serves binary WebSocket messages.
+func ListenBinaryWithCodec(cfg Config, codec BinaryStreamCodec, configure ...func(*BinaryOptions)) (*Server, error) {
+	if codec == nil {
+		return nil, errors.New("realtime: missing binary codec")
+	}
+	return listen(cfg, codec, nil, configure)
+}
+
+func listen[T Payload](cfg Config, codec, defaultCodec Codec[T], configure []func(*SessionOptions[T])) (*Server, error) {
+	var zero T
+	_, binary := any(zero).([]byte)
+	if err := cfg.prepare(binary, codec != nil); err != nil {
 		return nil, err
 	}
-	var opts Options
+	if codec == nil {
+		codec = defaultCodec
+	}
+	var opts SessionOptions[T]
 	for _, apply := range configure {
 		if apply != nil {
 			apply(&opts)
@@ -50,7 +88,8 @@ func Listen(cfg Config, configure ...func(*Options)) (*Server, error) {
 	if err := opts.prepare(); err != nil {
 		return nil, err
 	}
-	s := &Server{addr: cfg.Addr, path: cfg.WebSocketPath, codec: cfg.Codec, opts: opts}
+	s := &Server{addr: cfg.Addr, path: cfg.WebSocketPath, maxConnections: opts.MaxConnections}
+	s.dispatch = &sessionHandler[T]{Server: s, opts: opts, codec: codec}
 	tc := &tls.Config{Certificates: []tls.Certificate{cfg.Certificate}}
 	if cfg.Transports&WSS != 0 {
 		tcp, err := net.Listen("tcp", cfg.Addr)
@@ -151,7 +190,7 @@ func (s *Server) Serve(parent context.Context) error {
 	var hs *http.Server
 	if s.tcp != nil {
 		hs = &http.Server{
-			Handler:           s.handler(ctx),
+			Handler:           s.dispatch.handler(ctx),
 			ReadHeaderTimeout: 5 * time.Second,
 			BaseContext:       func(net.Listener) context.Context { return ctx },
 		}
@@ -191,7 +230,7 @@ func (s *Server) admit() bool {
 	if s.closing {
 		return false
 	}
-	if s.opts.MaxConnections > 0 && s.reserved >= s.opts.MaxConnections {
+	if s.maxConnections > 0 && s.reserved >= s.maxConnections {
 		s.counters.capacityRejections.Add(1)
 		return false
 	}
@@ -207,7 +246,7 @@ func (s *Server) leave() {
 	s.sessions.Done()
 }
 
-func (s *Server) handler(ctx context.Context) http.Handler {
+func (s *sessionHandler[T]) handler(ctx context.Context) http.Handler {
 	upgrader := websocket.Upgrader{HandshakeTimeout: 5 * time.Second}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != s.path {
@@ -224,7 +263,7 @@ func (s *Server) handler(ctx context.Context) http.Handler {
 			return
 		}
 		c.SetReadLimit(MaxMessageBytes)
-		s.handle(ctx, "wss", wsWire{c})
+		s.handle(ctx, "wss", wsWire[T]{Conn: c, controlTimeout: min(s.opts.WriteTimeout, time.Second)})
 	})
 }
 
@@ -242,11 +281,11 @@ func (s *Server) accept(ctx context.Context) error {
 			}
 			continue
 		}
-		go s.openStream(ctx, conn)
+		go s.dispatch.openStream(ctx, conn)
 	}
 }
 
-func (s *Server) openStream(ctx context.Context, conn *quic.Conn) {
+func (s *sessionHandler[T]) openStream(ctx context.Context, conn *quic.Conn) {
 	defer s.leave()
 	opening, stop := context.WithTimeout(ctx, s.opts.StreamOpenTimeout)
 	stream, err := conn.AcceptStream(opening)
@@ -258,14 +297,14 @@ func (s *Server) openStream(ctx context.Context, conn *quic.Conn) {
 		_ = conn.CloseWithError(0, "")
 		return
 	}
-	s.handle(ctx, "quic", quicWire{Stream: stream, conn: conn, codec: s.codec, frameTimeout: s.opts.FrameReadTimeout})
+	s.handle(ctx, "quic", quicWire[T]{Stream: stream, conn: conn, codec: s.codec, frameTimeout: s.opts.FrameReadTimeout})
 }
 
-func (s *Server) handle(parent context.Context, transport string, w wire) {
+func (s *sessionHandler[T]) handle(parent context.Context, transport string, w wire[T]) {
 	ctx, cancel := context.WithCancel(parent)
 	c := newConnection(s.next.Add(1), transport, w, &s.opts, &s.counters)
 	c.cancel = cancel
-	if q, ok := w.(quicWire); ok {
+	if q, ok := w.(quicWire[T]); ok {
 		detach := context.AfterFunc(q.conn.Context(), cancel)
 		defer detach()
 		// A remote stop ends this stream, but a local FIN must allow draining.
@@ -279,7 +318,7 @@ func (s *Server) handle(parent context.Context, transport string, w wire) {
 	stop := context.AfterFunc(ctx, c.close)
 	read := w.read
 	var readerDone <-chan struct{}
-	if ws, ok := w.(wsWire); ok {
+	if ws, ok := w.(wsWire[T]); ok {
 		read, readerDone = ws.watch(ctx, cancel)
 	}
 	accepted := false
@@ -312,7 +351,7 @@ func (s *Server) handle(parent context.Context, transport string, w wire) {
 	for ctx.Err() == nil {
 		msg, err := read()
 		if err != nil {
-			if q, ok := w.(quicWire); ok && ctx.Err() == nil {
+			if q, ok := w.(quicWire[T]); ok && ctx.Err() == nil {
 				if err == io.EOF {
 					c.finishStream(ctx, q.Stream, s.opts.DrainTimeout)
 				}
@@ -332,7 +371,15 @@ func (s *Server) handle(parent context.Context, transport string, w wire) {
 			}
 		}
 		s.counters.received.Add(1)
-		if s.counters.invoke(func() error { return s.opts.OnMessage(ctx, c, msg) }) != nil {
+		if s.counters.invoke(func() error {
+			err := s.opts.OnMessage(ctx, c, msg)
+			if err != nil {
+				if ws, ok := w.(wsWire[T]); ok && ws.messageType() == websocket.BinaryMessage && errors.Is(err, ErrInvalidMessage) {
+					ws.sendClose(websocket.CloseInvalidFramePayloadData)
+				}
+			}
+			return err
+		}) != nil {
 			return
 		}
 	}

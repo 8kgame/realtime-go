@@ -1,6 +1,6 @@
 # realtime-go
 
-A Go server library for ordered UTF-8 messages over reliable QUIC streams and secure WebSockets (WSS). Use either listener independently or serve both on one port. The same application callbacks handle both transports.
+A Go server library for ordered text or binary messages over reliable QUIC streams and secure WebSockets (WSS). Use either listener independently or serve both on one port. The same application callbacks handle both transports.
 
 ## Install
 
@@ -41,17 +41,36 @@ func Run(ctx context.Context, addr string, cert tls.Certificate) error {
 }
 ```
 
+## Binary messages
+
+Use `ListenBinary` for an endpoint that carries arbitrary bytes. The listener type is fixed at startup. The following callback can be used with the imports from the echo example.
+
+```go
+func binaryEcho(cfg realtime.Config) (*realtime.Server, error) {
+    return realtime.ListenBinary(cfg, func(o *realtime.BinaryOptions) {
+        o.OnMessage = func(ctx context.Context, c realtime.BinaryConnection, data []byte) error {
+            return c.Send(ctx, data)
+        }
+    })
+}
+```
+
+- WSS carries one payload per binary message. A text message on this listener triggers close code 1003. Return or wrap `ErrInvalidMessage` in `OnMessage` to signal an invalid binary payload with code 1007. The server attempts a bounded close without sending error text.
+- QUIC uses `realtime.DefaultBinaryProtocol` with `realtime.BinaryVarintCodec{}`. Prefix each payload with its length in bytes as a minimal unsigned base-128 varint. Empty messages are valid. The maximum payload is 64 KiB. Use `ListenBinaryWithCodec` with a distinct `QUICProtocol` for custom framing.
+- The receiver owns each delivered byte slice. Keep the sending buffer unchanged until `Send` returns. Binary processors must treat inputs as read-only and return the original input or a new owned buffer.
+- `BinaryOptions` has the same limits and lifecycle as `Options`. Its `NewProcessor` returns a `BinaryMessageProcessor` whose hooks work with `[]byte`. Both modes enforce the message limit before and after processing.
+
 ## Choose listeners
 
 | Transports | Sockets | Client |
 | --- | --- | --- |
 | `realtime.QUIC` | UDP only | Open a bidirectional QUIC stream and send the first message. |
-| `realtime.WSS` | TCP only | Connect a WebSocket to `/ws` over HTTPS and send text messages. |
+| `realtime.WSS` | TCP only | Connect a WebSocket to `/ws` over HTTPS and send messages of the configured type. |
 | `realtime.QUIC \| realtime.WSS` or zero | UDP and TCP on the same port | Both clients share the same callback API. |
 
 Dual mode requires both binds to succeed. If one fails, the server releases the other. With an ephemeral port, read the selected address from `server.Addr()`. A client that prefers QUIC can try WSS when UDP is unavailable. The client controls this policy. A new connection gets a new ID and never inherits pending messages.
 
-The default QUIC application protocol is `realtime.DefaultProtocol`. Each connection uses one client-initiated bidirectional stream. Use `realtime.VarintCodec{}` to read and write messages. It prefixes the UTF-8 payload with its byte length as an unsigned base-128 varint. A host may supply its own concurrency-safe `StreamCodec` together with a distinct `QUICProtocol`. Bound allocations in the codec and consume exactly one message per read. The payload limit is 64 KiB on both transports.
+The default QUIC application protocol for text is `realtime.DefaultProtocol`. Each connection uses one client-initiated bidirectional stream. Use `realtime.VarintCodec{}` to read and write messages. It prefixes the UTF-8 payload with its byte length as an unsigned base-128 varint. A host may supply its own concurrency-safe `StreamCodec` together with a distinct `QUICProtocol`. Bound allocations in the codec and consume exactly one message per read. The payload limit is 64 KiB on both transports.
 
 Set `WebSocketPath` to change the exact WSS route. Other paths return 404 unless the host supplies `Options.Fallback`. The WebSocket upgrader uses its default same-origin check.
 
@@ -92,7 +111,7 @@ This example uses the standard `strings` package for formatting. The host suppli
 
 - The factory runs before admission to the application. An error, a panic, or a missing direction ends that connection. A returned `Close` callback runs once after processing stops, including on initialization failure.
 - Inbound processing runs before `OnMessage`. Outbound processing runs under the serialized writer, including for server pushes. Keep each direction ordered and make shared state safe for concurrent reads and writes. Calling `Send` from `Outbound` would wait for the current writer.
-- Invalid output or a processing error ends the connection without sending the original text. The library exposes failure counts through `Stats.ProcessingFailures`. Both input and output must fit the message limit.
+- Invalid output or a processing error ends the connection without sending the original payload. The library exposes failure counts through `Stats.ProcessingFailures`. Both input and output must fit the message limit.
 - Outbound processing uses the same write deadline as the send. Hooks must return promptly on cancellation.
 
 ## Retry connection attempts

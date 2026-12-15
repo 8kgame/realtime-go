@@ -24,6 +24,11 @@ func startServer(t *testing.T, cfg realtime.Config, opt func(*realtime.Options))
 	if err != nil {
 		t.Fatal(err)
 	}
+	return serve(t, server)
+}
+
+func serve(t *testing.T, server *realtime.Server) *realtime.Server {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- server.Serve(ctx) }()

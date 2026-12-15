@@ -6,11 +6,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,6 +34,38 @@ func echoTransport(o *realtime.Options) {
 	}
 }
 
+// An ephemeral UDP port may already be used by a TCP client and vice
+// versa. Check both before reserving one for the duration of the test.
+func occupyOne(t *testing.T, addr string, occupied realtime.Transport) string {
+	t.Helper()
+	for range 16 {
+		tcp, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound := tcp.Addr().String()
+		udp, err := net.ListenPacket("udp", bound)
+		if err != nil {
+			_ = tcp.Close()
+			if errors.Is(err, syscall.EADDRINUSE) {
+				continue
+			}
+			t.Fatal(err)
+		}
+		var keep, release io.Closer = tcp, udp
+		if occupied == realtime.QUIC {
+			keep, release = release, keep
+		}
+		t.Cleanup(func() { _ = keep.Close() })
+		if err := release.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return bound
+	}
+	t.Fatal("no shared loopback port available")
+	return ""
+}
+
 func TestTransportModes(t *testing.T) {
 	const both = realtime.QUIC | realtime.WSS
 	for _, tc := range []struct {
@@ -46,19 +80,9 @@ func TestTransportModes(t *testing.T) {
 			// Keep the disabled transport's port occupied throughout the test.
 			switch tc.mode {
 			case realtime.QUIC:
-				tcp, err := net.Listen("tcp", cfg.Addr)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { tcp.Close() })
-				cfg.Addr = tcp.Addr().String()
+				cfg.Addr = occupyOne(t, cfg.Addr, realtime.WSS)
 			case realtime.WSS:
-				udp, err := net.ListenPacket("udp", cfg.Addr)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { udp.Close() })
-				cfg.Addr = udp.LocalAddr().String()
+				cfg.Addr = occupyOne(t, cfg.Addr, realtime.QUIC)
 			}
 			s, err := realtime.Listen(cfg, echoTransport)
 			if err != nil {
@@ -178,12 +202,7 @@ func checkWSSEcho(t *testing.T, addr string, roots *x509.CertPool) {
 
 func TestListenFailureReleasesPort(t *testing.T) {
 	cfg, _ := loopbackConfig()
-	udp, err := net.ListenPacket("udp", cfg.Addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udp.Close()
-	cfg.Addr = udp.LocalAddr().String()
+	cfg.Addr = occupyOne(t, cfg.Addr, realtime.QUIC)
 	cfg.Transports = realtime.QUIC | realtime.WSS
 	expectListenFailure(t, cfg, "dual mode started with UDP unavailable")
 	tcp, err := net.Listen("tcp", cfg.Addr)

@@ -8,16 +8,26 @@ import (
 	"unicode/utf8"
 )
 
-// MaxMessageBytes limits a UTF-8 message on either transport, excluding framing.
+// MaxMessageBytes limits a message on either transport, excluding framing.
 const MaxMessageBytes = 64 << 10
 
-// StreamCodec defines message boundaries on a reliable stream. Implementations
+// Payload is the per-listener message type.
+type Payload interface{ string | []byte }
+
+// StreamCodec frames UTF-8 text on a reliable stream.
+type StreamCodec = Codec[string]
+
+// BinaryStreamCodec frames bytes on a reliable stream. ReadMessage transfers
+// ownership of the result. WriteMessage may not modify or retain its input.
+type BinaryStreamCodec = Codec[[]byte]
+
+// Codec defines message boundaries on a reliable stream. Implementations
 // must be safe for concurrent calls, consume exactly one message per read and
 // bound allocations before reading a body. Never retain the reader or writer.
 // Return io.ErrUnexpectedEOF for incomplete messages.
-type StreamCodec interface {
-	ReadMessage(io.Reader) (string, error)
-	WriteMessage(io.Writer, string) error
+type Codec[T Payload] interface {
+	ReadMessage(io.Reader) (T, error)
+	WriteMessage(io.Writer, T) error
 }
 
 // VarintCodec prefixes each UTF-8 string with its byte length as an unsigned
@@ -62,8 +72,9 @@ func (r *byteReader) ReadByte() (byte, error) {
 	return r.one[0], err
 }
 
-func valid(text string) bool {
-	return len(text) <= MaxMessageBytes && utf8.ValidString(text)
+func valid[T Payload](msg T) bool {
+	text, isText := any(msg).(string)
+	return len(msg) <= MaxMessageBytes && (!isText || utf8.ValidString(text))
 }
 
 func (VarintCodec) ReadMessage(r io.Reader) (string, error) {
@@ -97,12 +108,59 @@ func (VarintCodec) ReadMessage(r io.Reader) (string, error) {
 }
 
 func (VarintCodec) WriteMessage(w io.Writer, text string) error {
-	if !valid(text) {
+	return writeFrame(w, text)
+}
+
+// BinaryVarintCodec prefixes an arbitrary payload with its byte length as a
+// minimal unsigned base-128 varint. It is the default codec for ListenBinary.
+type BinaryVarintCodec struct{}
+
+func (BinaryVarintCodec) ReadMessage(r io.Reader) ([]byte, error) {
+	br, ok := r.(io.ByteReader)
+	if !ok {
+		br = &byteReader{Reader: r}
+	}
+	n := 0
+	for shift := 0; ; shift += 7 {
+		b, err := br.ReadByte()
+		if err != nil {
+			if shift != 0 && errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		n |= int(b&0x7f) << shift
+		if n > MaxMessageBytes || (shift != 0 && b == 0) {
+			return nil, ErrInvalidMessage
+		}
+		if b < 0x80 {
+			break
+		}
+		if 1<<(shift+7) > MaxMessageBytes {
+			return nil, ErrInvalidMessage
+		}
+	}
+	data := make([]byte, n)
+	if _, err := io.ReadFull(r, data); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
+func (BinaryVarintCodec) WriteMessage(w io.Writer, data []byte) error {
+	return writeFrame(w, data)
+}
+
+func writeFrame[T Payload](w io.Writer, msg T) error {
+	if !valid(msg) {
 		return ErrInvalidMessage
 	}
-	frame := borrowFrame(len(text))
-	buf := binary.AppendUvarint(frame.data[:0], uint64(len(text)))
-	buf = append(buf, text...)
+	frame := borrowFrame(len(msg))
+	buf := binary.AppendUvarint(frame.data[:0], uint64(len(msg)))
+	buf = append(buf, msg...)
 	defer frame.release(len(buf))
 	n, err := w.Write(buf)
 	if err == nil && n != len(buf) {

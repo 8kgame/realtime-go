@@ -14,30 +14,37 @@ var (
 	ErrBackpressure = errors.New("realtime: pending send limit reached")
 	// ErrClosed means this connection no longer accepts messages.
 	ErrClosed = errors.New("realtime: connection closed")
-	// ErrInvalidMessage means a message is too large or is not UTF-8 text.
-	ErrInvalidMessage = errors.New("realtime: invalid text message")
+	// ErrInvalidMessage means a message exceeds the size limit or has an invalid type or encoding.
+	ErrInvalidMessage = errors.New("realtime: invalid message")
 )
 
-// Connection represents a single physical connection. IDs are local to one
+// Connection is a text channel.
+type Connection = Channel[string]
+
+// BinaryConnection is a binary channel. Keep the payload unchanged until
+// Send returns. The library never retains the caller's buffer after Send.
+type BinaryConnection = Channel[[]byte]
+
+// Channel represents a single physical connection. IDs are local to one
 // server. Transport returns "quic" or "wss". Send may be called concurrently.
 // A successful write does not imply that the application received a message.
-type Connection interface {
+type Channel[T Payload] interface {
 	ID() uint64
 	Transport() string
-	Send(ctx context.Context, text string) error
+	Send(ctx context.Context, msg T) error
 }
 
-type wire interface {
-	read() (string, error)
-	write(string) error
+type wire[T Payload] interface {
+	read() (T, error)
+	write(T) error
 	SetWriteDeadline(time.Time) error
 	close()
 }
 
-type connection struct {
+type connection[T Payload] struct {
 	id         uint64
 	transport  string
-	channel    wire
+	channel    wire[T]
 	done       chan struct{}
 	once       sync.Once
 	writer     chan struct{}
@@ -46,22 +53,22 @@ type connection struct {
 	maxPending int32
 	timeout    time.Duration
 	counters   *counters
-	processor  *processing
+	processor  *processing[T]
 	cancel     context.CancelFunc
 }
 
-func newConnection(id uint64, name string, w wire, opts *Options, metrics *counters) *connection {
-	return &connection{
+func newConnection[T Payload](id uint64, name string, w wire[T], opts *SessionOptions[T], metrics *counters) *connection[T] {
+	return &connection[T]{
 		id: id, transport: name, channel: w,
 		done: make(chan struct{}), writer: make(chan struct{}, 1),
 		maxPending: opts.MaxPendingSends, timeout: opts.WriteTimeout, counters: metrics,
 	}
 }
 
-func (c *connection) ID() uint64        { return c.id }
-func (c *connection) Transport() string { return c.transport }
+func (c *connection[T]) ID() uint64        { return c.id }
+func (c *connection[T]) Transport() string { return c.transport }
 
-func (c *connection) close() {
+func (c *connection[T]) close() {
 	c.once.Do(func() {
 		close(c.done)
 		if c.cancel != nil {
@@ -71,7 +78,7 @@ func (c *connection) close() {
 	})
 }
 
-func (c *connection) ready(ctx context.Context) error {
+func (c *connection[T]) ready(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -86,7 +93,7 @@ func (c *connection) ready(ctx context.Context) error {
 	}
 }
 
-func (c *connection) acquire(ctx context.Context, deadline time.Time) error {
+func (c *connection[T]) acquire(ctx context.Context, deadline time.Time) error {
 	// Only allocate a timer for a contended writer.
 	select {
 	case c.writer <- struct{}{}:
@@ -107,8 +114,8 @@ func (c *connection) acquire(ctx context.Context, deadline time.Time) error {
 	}
 }
 
-func (c *connection) Send(ctx context.Context, text string) error {
-	if !valid(text) {
+func (c *connection[T]) Send(ctx context.Context, msg T) error {
+	if !valid(msg) {
 		return ErrInvalidMessage
 	}
 	if err := c.ready(ctx); err != nil {
@@ -137,7 +144,7 @@ func (c *connection) Send(ctx context.Context, text string) error {
 
 	if c.processor != nil {
 		var err error
-		text, err = c.processor.outbound(ctx, deadline, text)
+		msg, err = c.processor.outbound(ctx, deadline, msg)
 		if err != nil {
 			c.close()
 			return err
@@ -152,7 +159,7 @@ func (c *connection) Send(ctx context.Context, text string) error {
 		// Cancellation during a write can leave a partial message. Retire this
 		// stream before releasing the writer, even if Close is still running.
 		stop := context.AfterFunc(ctx, c.close)
-		err = c.channel.write(text)
+		err = c.channel.write(msg)
 		if !stop() {
 			c.close()
 			err = ctx.Err()
@@ -175,7 +182,7 @@ func (c *connection) Send(ctx context.Context, text string) error {
 
 // A peer can finish sending and still be reading a response. Finish the
 // active write, send a FIN and keep the connection alive for retransmissions.
-func (c *connection) finishStream(ctx context.Context, stream io.Closer, timeout time.Duration) {
+func (c *connection[T]) finishStream(ctx context.Context, stream io.Closer, timeout time.Duration) {
 	c.draining.Store(true)
 	drain, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
